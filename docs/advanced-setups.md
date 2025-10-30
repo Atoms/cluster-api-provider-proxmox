@@ -182,7 +182,65 @@ Our provider is able to look up templates based on their attached tags, for `Pro
 
 For example, you can set the `TEMPLATE_TAGS="tag1,tag2"` environment variable. Your custom image will then be used when using the [auto-image](https://github.com/ionos-cloud/cluster-api-provider-ionoscloud/blob/main/templates/cluster-template-auto-image.yaml) template.
 
-Please note: Passed tags must be an exact 1:1 match with the tags on the template you want to use.  The matched result must be unique. If multiple templates are found, provisioning will fail.
+**N.B.** Passed tags must be an exact 1:1 match with the tags on the template you want to use.
+
+### localStorage
+
+`false` (default)
+* Shared storage is assumed for template.
+* The template must be accessible from any node.
+* Only one template with the matching tags should exist in the entire cluster.
+* If multiple templates found, the operation fails.
+
+`true`
+* Local storage is assumed for templates.
+* Each node listed in the `allowedNodes` is expected to have a copy of the template stored locally.
+* If any of the nodes in `allowedNodes` is missing the template, the operation fails.
+
+### Template lookup and cluster classes
+With the ClusterClasses provided in this repo, in your cluster you can choose one of two ways to tell CAPMOX which 
+Proxmox VM template to clone from. 1) Selector mode (tag-based) — recommended for multi-node setups:
+```yaml
+spec:
+  topology:
+    variables:
+      - name: templateSelector
+        value:
+          matchTags: ["capmox","ubuntu-24.04","k8s-1.33"]
+```
+This enables `templateSelector.matchTags`, and removes `sourceNode` and `templateID`.
+
+Or 2) Explicit mode (sourceNode/templateID) — default if templateSelector is not set.
+```yaml
+spec:
+  topology:
+    variables:
+      - name: cloneSpec
+        value:
+          machineSpec:
+            controlPlane:
+              sourceNode: pve1
+              templateID: 100
+            workerNode:
+              sourceNode: pve1
+              templateID: 100
+            loadBalancer:
+              sourceNode: pve1
+              templateID: 100
+ ```
+
+If using local (not shared) storage on nodes, you can also set `localStorage: true` in the selector:
+```yaml
+spec:
+  topology:
+    variables:
+      - name: localStorage
+        value: true
+```
+See earlier `localStorage` section for details. If using Explicit mode, `localStorage` is not applicable and should not
+be set or leave the default `false`. In explicit mode you’re telling CAPMOX exactly which node and template ID to use. 
+That implicitly pins the clone to the node where that template resides, regardless of whether the backing storage is 
+local or shared.
 
 ## Proxmox RBAC with least privileges
 
@@ -307,6 +365,71 @@ spec:
 
 You can set either `ipv4PoolRef` or `ipv6PoolRef` or you can also set them both for dual-stack.
 It's up for you also to manage the IP Pool, you can choose a `GlobalInClusterIPPool` or an `InClusterIPPool`.
+
+## Additional Volumes
+By default, only a boot volume is created in machines. If additional disks are required for data storage, they can be 
+specified in the ProxmoxMachineTemplates.
+
+```yaml
+kind: ProxmoxMachineTemplate
+spec:
+  template:
+    spec:
+      storage: local-lvm  # Optional: a default storage to use when a volume doesn't set .storage
+      disks:
+        additionalVolumes:
+          - disk: scsi1
+            sizeGb: 200
+          - disk: scsi2  # target slot (e.g. scsi1, sata1, virtio1, ide2)
+            sizeGb: 80  # capacity in gigabytes
+            # Optional flags:
+            storage: my-nfs  # Optional per-volume storage override. Uses .spec.template.spec.storage if omitted
+            format: qcow2  # Only specify if using file-backed storage. If omitted, default for disk is used.
+            discard: true
+            ioThread: true
+            ssd: true
+```
+In the same way, additionalVolumes can also be specified in ProxmoxClusters, ProxmoxClusterTemplates, 
+and ProxmoxMachines. Flags: format, discard, ioThread, and ssd are supported by this provider.
+See Proxmox [docs](https://pve.proxmox.com/pve-docs/qm.1.html#qm_hard_disk) for details about these flags.
+
+Alternatively if using cluster-class, define additionalVolumes in your cluster:
+```yaml
+kind: Cluster
+spec:
+  topology:
+    class: proxmox-clusterclass-cilium-v0.1.0
+    variables:
+      - name: workerAdditionalVolumes
+        value:
+          - { disk: scsi1, sizeGb: 80, storage: my-lvm }
+          - { disk: ide1, sizeGb: 80, storage: my-zfs }
+      - name: controlPlaneAdditionalVolumes
+        value:
+          - { disk: virtio1, sizeGb: 80, storage: my-zfs }
+      - name: loadBalancerAdditionalVolumes
+        value:
+          - { disk: sata1, sizeGb: 80, storage: my-nfs, format: qcow2 }
+```
+To use the same storage for all machines of a given type, can specify a `<type>Storage` variable and then omit `storage`
+from the `workerAdditionalVolumes`. Eg for workers:
+```yaml
+kind: Cluster
+metadata:
+  labels:
+    cluster.x-k8s.io/proxmox-cluster-cni: cilium
+  name: capmox-cluster
+spec:
+  topology:
+    class: proxmox-clusterclass-cilium-v0.1.0
+    variables:
+      - name: workerStorage
+        value: my-lvm
+      - name: workerAdditionalVolumes
+        value:
+          - { disk: scsi1, sizeGb: 80 }
+          - { disk: scsi2, sizeGb: 80 }
+```
 
 ## Notes
 
